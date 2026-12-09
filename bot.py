@@ -2,1217 +2,430 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
+import time
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
-import aiosqlite
 from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup,
-    InlineKeyboardButton, ReplyKeyboardMarkup,
-    KeyboardButton, ChatPermissions
+    Message, CallbackQuery, ChatPermissions,
+    InlineKeyboardMarkup, InlineKeyboardButton
 )
-from dotenv import load_dotenv
 
-
-# =========================================================
-# CONFIG
-# =========================================================
-
-load_dotenv()
+# =====================================================
+# НАСТРОЙКИ ИЗ RAILWAY VARIABLES
+# =====================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+COMMUNITY_CHAT_ID = int(os.getenv("COMMUNITY_CHAT_ID", "0"))
+
 ADMIN_IDS = {
     int(x.strip())
     for x in os.getenv("ADMIN_IDS", "").split(",")
-    if x.strip().isdigit()
+    if x.strip().lstrip("-").isdigit()
 }
-GROUP_ID = int(os.getenv("GROUP_ID", "0"))
-DATABASE_PATH = os.getenv("DATABASE_PATH", "apellas.db")
+
+VOTING_MINUTES = int(os.getenv("VOTING_MINUTES", "30"))
+WARN_LIMIT = int(os.getenv("WARN_LIMIT", "3"))
+AUTO_MUTE_MINUTES = int(os.getenv("AUTO_MUTE_MINUTES", "60"))
+MUTE_DEFAULT_MINUTES = int(os.getenv("MUTE_DEFAULT_MINUTES", "60"))
+
+BLOCK_LINKS = os.getenv("BLOCK_LINKS", "true").lower() in (
+    "true", "1", "yes"
+)
+
+FORBIDDEN_WORDS = [
+    word.strip().lower()
+    for word in os.getenv("FORBIDDEN_WORDS", "").split(",")
+    if word.strip()
+]
+
+DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+DB_PATH = Path(
+    os.getenv("DB_PATH", str(DATA_DIR / "community_bot.sqlite3"))
+)
 
 if not BOT_TOKEN:
-    raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
+    raise RuntimeError("В Railway не задан BOT_TOKEN")
 
-if not OWNER_ID:
-    raise RuntimeError("Не задан OWNER_ID в Railway Variables")
+if not COMMUNITY_CHAT_ID:
+    raise RuntimeError("В Railway не задан COMMUNITY_CHAT_ID")
+
+if not ADMIN_IDS:
+    raise RuntimeError("В Railway не задан ADMIN_IDS")
+
+
+# =====================================================
+# ЗАПУСК
+# =====================================================
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("apellas")
 
-bot = Bot(
-    BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-)
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-
-# =========================================================
-# TEXTS / BUTTONS
-# =========================================================
-
-WELCOME = (
-    "🎧 <b>APELLAS COMMUNITY</b>\n\n"
-    "Добро пожаловать в творческое музыкальное сообщество.\n"
-    "Здесь встречаются артисты, продюсеры, вокалисты "
-    "и люди, которые живут музыкой.\n\n"
-    "Подай заявку, расскажи о себе и покажи свои работы."
-)
-
-RULES = (
-    "📜 <b>ПРАВИЛА APELLAS COMMUNITY</b>\n\n"
-    "1. Уважай участников сообщества.\n"
-    "2. Не допускай оскорблений, травли и угроз.\n"
-    "3. Не публикуй спам и мошеннические ссылки.\n"
-    "4. Не присваивай чужие работы.\n"
-    "5. Соблюдай авторские права.\n"
-    "6. Не засоряй чаты рекламой.\n"
-    "7. Конфликты решай спокойно или обращайся к администрации.\n\n"
-    "Администрация может выдавать предупреждения, муты и баны."
-)
-
-main_keyboard = ReplyKeyboardMarkup(
-    keyboard=[
-        [
-            KeyboardButton(text="📝 Подать заявку"),
-            KeyboardButton(text="👤 Мой профиль")
-        ],
-        [
-            KeyboardButton(text="📜 Правила"),
-            KeyboardButton(text="ℹ️ Помощь")
-        ]
-    ],
-    resize_keyboard=True
-)
-
-admin_keyboard = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="📥 Заявки",
-                callback_data="admin:applications"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🔗 Установить ссылку",
-                callback_data="admin:setlink"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="👥 Участники",
-                callback_data="admin:members"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🛡 Модерация",
-                callback_data="admin:moderation"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📊 Статистика",
-                callback_data="admin:stats"
-            ),
-            InlineKeyboardButton(
-                text="📋 Журнал",
-                callback_data="admin:logs"
-            )
-        ]
-    ]
-)
-
-
-# =========================================================
-# FSM
-# =========================================================
-
-class ApplicationForm(StatesGroup):
-    nickname = State()
-    location = State()
-    role = State()
-    experience = State()
-    genres = State()
-    portfolio = State()
-    motivation = State()
-    contribution = State()
-
-
-class AdminStates(StatesGroup):
-    invite_link = State()
-    moderation_user = State()
-    moderation_reason = State()
-    moderation_duration = State()
-    rejection_reason = State()
-
-
-# =========================================================
-# DATABASE
-# =========================================================
-
-async def db_execute(query, params=()):
-    async with aiosqlite.connect(DATABASE_PATH) as con:
-        await con.execute(query, params)
-        await con.commit()
-
-
-async def db_fetchone(query, params=()):
-    async with aiosqlite.connect(DATABASE_PATH) as con:
-        con.row_factory = aiosqlite.Row
-        cur = await con.execute(query, params)
-        return await cur.fetchone()
-
-
-async def db_fetchall(query, params=()):
-    async with aiosqlite.connect(DATABASE_PATH) as con:
-        con.row_factory = aiosqlite.Row
-        cur = await con.execute(query, params)
-        return await cur.fetchall()
-
-
-async def init_db():
-    async with aiosqlite.connect(DATABASE_PATH) as con:
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS applications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                nickname TEXT,
-                location TEXT,
-                role TEXT,
-                experience TEXT,
-                genres TEXT,
-                portfolio TEXT,
-                motivation TEXT,
-                contribution TEXT,
-                status TEXT DEFAULT 'pending',
-                created_at TEXT,
-                reviewed_at TEXT,
-                reviewed_by INTEGER
-            )
-        """)
-
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                nickname TEXT,
-                joined_at TEXT
-            )
-        """)
-
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS warnings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                admin_id INTEGER NOT NULL,
-                reason TEXT,
-                created_at TEXT,
-                active INTEGER DEFAULT 1
-            )
-        """)
-
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS moderation (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                admin_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                reason TEXT,
-                until_time TEXT,
-                created_at TEXT
-            )
-        """)
-
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS staff (
-                user_id INTEGER PRIMARY KEY,
-                role TEXT NOT NULL
-            )
-        """)
-
-        await con.execute("""
-            CREATE TABLE IF NOT EXISTS logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                admin_id INTEGER,
-                action TEXT,
-                details TEXT,
-                created_at TEXT
-            )
-        """)
-
-        await con.commit()
-
-    await db_execute(
-        "INSERT OR IGNORE INTO staff(user_id, role) VALUES(?, ?)",
-        (OWNER_ID, "owner")
-    )
-
-    for admin_id in ADMIN_IDS:
-        await db_execute(
-            "INSERT OR IGNORE INTO staff(user_id, role) VALUES(?, ?)",
-            (admin_id, "admin")
-        )
-
-
-# =========================================================
-# HELPERS
-# =========================================================
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def is_admin_id(user_id):
-    return user_id == OWNER_ID or user_id in ADMIN_IDS
-
-
-async def is_staff(user_id):
-    if is_admin_id(user_id):
-        return True
-
-    row = await db_fetchone(
-        "SELECT user_id FROM staff WHERE user_id = ?",
-        (user_id,)
-    )
-    return row is not None
-
-
-async def is_owner(user_id):
-    return user_id == OWNER_ID
-
-
-async def log_action(admin_id, action, details=""):
-    await db_execute(
-        """
-        INSERT INTO logs(admin_id, action, details, created_at)
-        VALUES(?, ?, ?, ?)
-        """,
-        (admin_id, action, details, now())
-    )
-
-
-async def get_invite_link():
-    row = await db_fetchone(
-        "SELECT value FROM settings WHERE key = 'invite_link'"
-    )
-    return row["value"] if row else None
-
-
-async def set_invite_link(link):
-    await db_execute(
-        """
-        INSERT INTO settings(key, value)
-        VALUES('invite_link', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        """,
-        (link,)
-    )
-
-
-async def send_to_staff(text, reply_markup=None):
-    rows = await db_fetchall("SELECT user_id FROM staff")
-    ids = {int(row["user_id"]) for row in rows}
-    ids.add(OWNER_ID)
-
-    for admin_id in ids:
-        try:
-            await bot.send_message(
-                admin_id,
-                text,
-                reply_markup=reply_markup
-            )
-        except Exception as e:
-            logger.warning("Не удалось отправить админу %s: %s", admin_id, e)
-
-
-async def notify_user(user_id, text):
-    try:
-        await bot.send_message(user_id, text)
-    except Exception:
-        pass
-
-
-def valid_invite_link(link):
-    link = link.strip()
-    return (
-        link.startswith("https://t.me/+")
-        or link.startswith("http://t.me/+")
-        or link.startswith("https://t.me/joinchat/")
-        or link.startswith("http://t.me/joinchat/")
-    )
-
-
-def parse_target(message):
-    if message.reply_to_message and message.reply_to_message.from_user:
-        return message.reply_to_message.from_user.id
-
-    parts = (message.text or "").split()
-    if len(parts) >= 2 and parts[1].isdigit():
-        return int(parts[1])
-
-    return None
-
-
-async def get_application(application_id):
-    return await db_fetchone(
-        "SELECT * FROM applications WHERE id = ?",
-        (application_id,)
-    )
-
-
-def application_keyboard(application_id):
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="✅ Одобрить",
-                    callback_data=f"app:approve:{application_id}"
-                ),
-                InlineKeyboardButton(
-                    text="❌ Отклонить",
-                    callback_data=f"app:reject:{application_id}"
-                )
-            ]
-        ]
-    )
-
-
-# =========================================================
-# START / MENU
-# =========================================================
-
-@dp.message(CommandStart())
-async def start(message: Message, state: FSMContext):
-    await state.clear()
-
-    user = message.from_user
-    await db_execute(
-        """
-        INSERT INTO users(user_id, username, joined_at)
-        VALUES(?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET username = excluded.username
-        """,
-        (user.id, user.username or "", now())
-    )
-
-    await message.answer(WELCOME, reply_markup=main_keyboard)
-
-
-@dp.message(Command("help"))
-@dp.message(F.text == "ℹ️ Помощь")
-async def help_command(message: Message):
-    await message.answer(
-        "ℹ️ <b>Помощь Apellas Community</b>\n\n"
-        "/start — главное меню\n"
-        "/profile — твой профиль\n"
-        "/rules — правила сообщества\n"
-        "/cancel — отменить действие\n\n"
-        "Для связи с администрацией напиши сообщение владельцу сообщества."
-    )
-
-
-@dp.message(Command("rules"))
-@dp.message(F.text == "📜 Правила")
-async def rules_command(message: Message):
-    await message.answer(RULES)
-
-
-@dp.message(Command("cancel"))
-async def cancel_command(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer(
-        "Действие отменено.",
-        reply_markup=main_keyboard
-    )
-
-
-# =========================================================
-# APPLICATION FORM
-# =========================================================
+user_flows = {}
+vote_tasks = {}
 
 QUESTIONS = [
-    ("nickname", "Как тебя зовут или какой у тебя творческий псевдоним?"),
-    ("location", "Из какого ты города или страны?"),
-    ("role", "Чем занимаешься в музыке? Например: артист, битмейкер, звукорежиссёр."),
-    ("experience", "Как давно ты занимаешься музыкой?"),
-    ("genres", "В каких жанрах работаешь или какие жанры любишь?"),
-    ("portfolio", "Пришли ссылку на портфолио, трек, SoundCloud, YouTube, Spotify или другой пример работ."),
-    ("motivation", "Почему хочешь попасть в Apellas Community?"),
-    ("contribution", "Чем ты можешь быть полезен сообществу?")
+    "1/10. Как тебя зовут и как к тебе обращаться?",
+    "2/10. Сколько тебе лет?",
+    "3/10. Из какого ты города и страны?",
+    "4/10. Какие у тебя интересы и увлечения?",
+    "5/10. Почему ты хочешь вступить в наше комьюнити?",
+    "6/10. Насколько активно планируешь участвовать в жизни сообщества?",
+    "7/10. Был ли у тебя опыт в других сообществах?",
+    "8/10. Как ты обычно решаешь конфликты?",
+    "9/10. Чем ты можешь быть полезен нашему комьюнити?",
+    "10/10. Есть ли у тебя знакомые внутри сообщества?"
 ]
 
 
-async def ask_question(message, state, index):
-    field, question = QUESTIONS[index]
-    await state.set_state(getattr(ApplicationForm, field))
-    await message.answer(f"🎧 <b>Вопрос {index + 1}/8</b>\n\n{question}")
+# =====================================================
+# БАЗА ДАННЫХ
+# =====================================================
+
+def connect_db():
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
 
 
-@dp.message(Command("apply"))
-@dp.message(F.text == "📝 Подать заявку")
-async def apply_start(message: Message, state: FSMContext):
-    if message.chat.type != "private":
-        await message.answer("Подать заявку можно только в личных сообщениях с ботом.")
-        return
+def init_db():
+    with connect_db() as db:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT,
+            joined_at INTEGER,
+            last_seen INTEGER,
+            messages INTEGER DEFAULT 0
+        );
 
-    existing = await db_fetchone(
-        """
-        SELECT id, status FROM applications
-        WHERE user_id = ? AND status IN ('pending', 'approved')
-        ORDER BY id DESC LIMIT 1
-        """,
-        (message.from_user.id,)
+        CREATE TABLE IF NOT EXISTS warnings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            admin_id INTEGER,
+            reason TEXT,
+            created_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS blacklist (
+            user_id INTEGER PRIMARY KEY,
+            reason TEXT,
+            admin_id INTEGER,
+            created_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS applications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            answers TEXT,
+            status TEXT,
+            message_id INTEGER,
+            created_at INTEGER,
+            decided_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS votes (
+            application_id INTEGER,
+            voter_id INTEGER,
+            vote INTEGER,
+            created_at INTEGER,
+            PRIMARY KEY(application_id, voter_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reporter_id INTEGER,
+            target_id INTEGER,
+            text TEXT,
+            status TEXT DEFAULT 'open',
+            created_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS appeals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            text TEXT,
+            status TEXT DEFAULT 'open',
+            created_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS reputation (
+            user_id INTEGER PRIMARY KEY,
+            points INTEGER DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS rep_given (
+            giver_id INTEGER,
+            target_id INTEGER,
+            created_at INTEGER,
+            PRIMARY KEY(giver_id, target_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS activity (
+            user_id INTEGER,
+            day TEXT,
+            messages INTEGER DEFAULT 0,
+            PRIMARY KEY(user_id, day)
+        );
+        """)
+        db.commit()
+
+
+def current_time():
+    return int(time.time())
+
+
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+
+def escape_html(value):
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
     )
 
-    if existing:
-        if existing["status"] == "pending":
-            await message.answer("⏳ Твоя заявка уже находится на рассмотрении.")
-        else:
-            await message.answer("✅ Твоя заявка уже была одобрена.")
+
+def user_name(user):
+    name = escape_html(user.full_name or "Пользователь")
+    username = f" (@{escape_html(user.username)})" if user.username else ""
+    return f"{name}{username} [<code>{user.id}</code>]"
+
+
+async def save_user(user, count_message=False):
+    if not user:
         return
 
-    await state.clear()
-    await state.update_data(answers={})
-    await message.answer(
-        "📝 <b>Заявка в Apellas Community</b>\n\n"
-        "Ответь на 8 вопросов. Портфолио обязательно.\n"
-        "В любой момент можно написать /cancel."
-    )
-    await ask_question(message, state, 0)
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-
-async def save_answer(message: Message, state: FSMContext, field, next_index):
-    value = (message.text or "").strip()
-
-    if not value:
-        await message.answer("Пожалуйста, отправь текстовый ответ.")
-        return
-
-    data = await state.get_data()
-    answers = data.get("answers", {})
-    answers[field] = value
-    await state.update_data(answers=answers)
-
-    if next_index < len(QUESTIONS):
-        await ask_question(message, state, next_index)
-        return
-
-    user = message.from_user
-    await db_execute(
-        """
-        INSERT INTO applications(
-            user_id, username, nickname, location, role, experience,
-            genres, portfolio, motivation, contribution, status, created_at
-        )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-        """,
-        (
+    with connect_db() as db:
+        db.execute("""
+            INSERT INTO users
+            (user_id, username, full_name, joined_at, last_seen, messages)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username=excluded.username,
+                full_name=excluded.full_name,
+                last_seen=excluded.last_seen,
+                messages=users.messages + excluded.messages
+        """, (
             user.id,
             user.username or "",
-            answers.get("nickname", ""),
-            answers.get("location", ""),
-            answers.get("role", ""),
-            answers.get("experience", ""),
-            answers.get("genres", ""),
-            answers.get("portfolio", ""),
-            answers.get("motivation", ""),
-            answers.get("contribution", ""),
-            now()
-        )
-    )
-
-    row = await db_fetchone(
-        "SELECT id FROM applications WHERE user_id = ? ORDER BY id DESC LIMIT 1",
-        (user.id,)
-    )
-    application_id = row["id"]
-
-    await state.clear()
-    await message.answer(
-        "✅ <b>Заявка отправлена!</b>\n\n"
-        "Администрация рассмотрит её и сообщит тебе результат.",
-        reply_markup=main_keyboard
-    )
-
-    application = await get_application(application_id)
-    text = (
-        f"📥 <b>НОВАЯ ЗАЯВКА #{application_id}</b>\n\n"
-        f"👤 Пользователь: {application['nickname']}\n"
-        f"🆔 ID: <code>{application['user_id']}</code>\n"
-        f"Username: @{application['username'] or 'не указан'}\n\n"
-        f"🌍 Город: {application['location']}\n"
-        f"🎤 Роль: {application['role']}\n"
-        f"⏳ Опыт: {application['experience']}\n"
-        f"🎵 Жанры: {application['genres']}\n"
-        f"🔗 Портфолио: {application['portfolio']}\n\n"
-        f"💬 Почему хочет вступить:\n{application['motivation']}\n\n"
-        f"🤝 Чем будет полезен:\n{application['contribution']}"
-    )
-
-    await send_to_staff(text, application_keyboard(application_id))
-
-
-@dp.message(ApplicationForm.nickname)
-async def answer_nickname(message: Message, state: FSMContext):
-    await save_answer(message, state, "nickname", 1)
-
-
-@dp.message(ApplicationForm.location)
-async def answer_location(message: Message, state: FSMContext):
-    await save_answer(message, state, "location", 2)
-
-
-@dp.message(ApplicationForm.role)
-async def answer_role(message: Message, state: FSMContext):
-    await save_answer(message, state, "role", 3)
-
-
-@dp.message(ApplicationForm.experience)
-async def answer_experience(message: Message, state: FSMContext):
-    await save_answer(message, state, "experience", 4)
-
-
-@dp.message(ApplicationForm.genres)
-async def answer_genres(message: Message, state: FSMContext):
-    await save_answer(message, state, "genres", 5)
-
-
-@dp.message(ApplicationForm.portfolio)
-async def answer_portfolio(message: Message, state: FSMContext):
-    value = (message.text or "").strip()
-    if not re.match(r"^https?://", value, re.I):
-        await message.answer("Нужна ссылка, начинающаяся с https:// или http://")
-        return
-    await save_answer(message, state, "portfolio", 6)
-
-
-@dp.message(ApplicationForm.motivation)
-async def answer_motivation(message: Message, state: FSMContext):
-    await save_answer(message, state, "motivation", 7)
-
-
-@dp.message(ApplicationForm.contribution)
-async def answer_contribution(message: Message, state: FSMContext):
-    await save_answer(message, state, "contribution", 8)
-
-
-# =========================================================
-# PROFILE
-# =========================================================
-
-@dp.message(Command("profile"))
-@dp.message(F.text == "👤 Мой профиль")
-async def profile(message: Message):
-    row = await db_fetchone(
-        """
-        SELECT * FROM applications
-        WHERE user_id = ?
-        ORDER BY id DESC LIMIT 1
-        """,
-        (message.from_user.id,)
-    )
-
-    if not row:
-        await message.answer("У тебя пока нет анкеты. Нажми «📝 Подать заявку».")
-        return
-
-    status_names = {
-        "pending": "⏳ На рассмотрении",
-        "approved": "✅ Одобрена",
-        "rejected": "❌ Отклонена"
-    }
-
-    await message.answer(
-        f"👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
-        f"Псевдоним: {row['nickname']}\n"
-        f"Город: {row['location']}\n"
-        f"Деятельность: {row['role']}\n"
-        f"Опыт: {row['experience']}\n"
-        f"Жанры: {row['genres']}\n"
-        f"Портфолио: {row['portfolio']}\n\n"
-        f"Статус заявки: {status_names.get(row['status'], row['status'])}"
-    )
-
-
-# =========================================================
-# ADMIN PANEL
-# =========================================================
-
-@dp.message(Command("admin"))
-async def admin_command(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-
-    await message.answer(
-        "🛡 <b>APELLAS — ПАНЕЛЬ АДМИНИСТРАТОРА</b>\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=admin_keyboard
-    )
-
-
-@dp.callback_query(F.data == "admin:applications")
-async def admin_applications(call: CallbackQuery):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    rows = await db_fetchall(
-        """
-        SELECT id, nickname, user_id, created_at
-        FROM applications
-        WHERE status = 'pending'
-        ORDER BY id DESC LIMIT 20
-        """
-    )
-
-    if not rows:
-        await call.message.answer("📭 Новых заявок нет.")
-        await call.answer()
-        return
-
-    await call.message.answer("📥 <b>Заявки на рассмотрении:</b>")
-
-    for row in rows:
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="Открыть заявку",
-                        callback_data=f"app:view:{row['id']}"
-                    )
-                ]
-            ]
-        )
-        await call.message.answer(
-            f"Заявка #{row['id']}\n"
-            f"Псевдоним: {row['nickname']}\n"
-            f"ID: <code>{row['user_id']}</code>\n"
-            f"Дата: {row['created_at']}",
-            reply_markup=keyboard
-        )
-
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("app:view:"))
-async def view_application(call: CallbackQuery):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    application_id = int(call.data.split(":")[2])
-    row = await get_application(application_id)
-
-    if not row:
-        await call.answer("Заявка не найдена", show_alert=True)
-        return
-
-    text = (
-        f"📥 <b>ЗАЯВКА #{application_id}</b>\n\n"
-        f"👤 {row['nickname']}\n"
-        f"🆔 <code>{row['user_id']}</code>\n"
-        f"Username: @{row['username'] or 'не указан'}\n"
-        f"🌍 {row['location']}\n"
-        f"🎤 {row['role']}\n"
-        f"⏳ {row['experience']}\n"
-        f"🎵 {row['genres']}\n"
-        f"🔗 {row['portfolio']}\n\n"
-        f"💬 {row['motivation']}\n\n"
-        f"🤝 {row['contribution']}\n\n"
-        f"Статус: {row['status']}"
-    )
-
-    await call.message.answer(
-        text,
-        reply_markup=application_keyboard(application_id)
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("app:approve:"))
-async def approve_application(call: CallbackQuery):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    application_id = int(call.data.split(":")[2])
-    row = await get_application(application_id)
-
-    if not row or row["status"] != "pending":
-        await call.answer("Заявка уже обработана или не найдена.", show_alert=True)
-        return
-
-    link = await get_invite_link()
-
-    if not link:
-        await call.answer(
-            "Сначала установи ссылку в админ-панели!",
-            show_alert=True
-        )
-        return
-
-    await db_execute(
-        """
-        UPDATE applications
-        SET status = 'approved', reviewed_at = ?, reviewed_by = ?
-        WHERE id = ? AND status = 'pending'
-        """,
-        (now(), call.from_user.id, application_id)
-    )
-
-    await db_execute(
-        """
-        INSERT INTO users(user_id, username, nickname, joined_at)
-        VALUES(?, ?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET nickname = excluded.nickname
-        """,
-        (
-            row["user_id"],
-            row["username"] or "",
-            row["nickname"] or "",
-            now()
-        )
-    )
-
-    await notify_user(
-        row["user_id"],
-        "🎉 <b>ТВОЯ ЗАЯВКА ОДОБРЕНА!</b>\n\n"
-        "Добро пожаловать в Apellas Community.\n\n"
-        f"🔗 <b>Ссылка для вступления:</b>\n{link}\n\n"
-        "Пожалуйста, ознакомься с правилами сообщества."
-    )
-
-    await log_action(
-        call.from_user.id,
-        "APPROVE",
-        f"Заявка #{application_id}, пользователь {row['user_id']}"
-    )
-
-    await call.message.edit_reply_markup(reply_markup=None)
-    await call.message.answer(
-        f"✅ Заявка #{application_id} одобрена.\n"
-        f"Ссылка отправлена пользователю."
-    )
-    await call.answer("Одобрено")
-
-
-@dp.callback_query(F.data.startswith("app:reject:"))
-async def reject_application(call: CallbackQuery, state: FSMContext):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    application_id = int(call.data.split(":")[2])
-    row = await get_application(application_id)
-
-    if not row or row["status"] != "pending":
-        await call.answer("Заявка уже обработана.", show_alert=True)
-        return
-
-    await state.set_state(AdminStates.rejection_reason)
-    await state.update_data(reject_application_id=application_id)
-
-    await call.message.answer(
-        f"Напиши причину отклонения заявки #{application_id}.\n"
-        "Для отмены отправь /cancel."
-    )
-    await call.answer()
-
-
-@dp.message(AdminStates.rejection_reason)
-async def reject_reason(message: Message, state: FSMContext):
-    if not await is_staff(message.from_user.id):
-        await state.clear()
-        return
-
-    data = await state.get_data()
-    application_id = data["reject_application_id"]
-    row = await get_application(application_id)
-    reason = (message.text or "").strip()
-
-    if not row or row["status"] != "pending":
-        await message.answer("Заявка уже обработана.")
-        await state.clear()
-        return
-
-    await db_execute(
-        """
-        UPDATE applications
-        SET status = 'rejected', reviewed_at = ?, reviewed_by = ?
-        WHERE id = ?
-        """,
-        (now(), message.from_user.id, application_id)
-    )
-
-    await notify_user(
-        row["user_id"],
-        "❌ <b>Твоя заявка в Apellas Community отклонена.</b>\n\n"
-        f"Причина: {reason}"
-    )
-
-    await log_action(
-        message.from_user.id,
-        "REJECT",
-        f"Заявка #{application_id}: {reason}"
-    )
-
-    await message.answer(f"❌ Заявка #{application_id} отклонена.")
-    await state.clear()
-
-
-# =========================================================
-# INVITE LINK MANAGEMENT
-# =========================================================
-
-@dp.callback_query(F.data == "admin:setlink")
-async def admin_setlink(call: CallbackQuery, state: FSMContext):
-    if not await is_owner(call.from_user.id):
-        await call.answer("Только владелец может менять ссылку.", show_alert=True)
-        return
-
-    await state.set_state(AdminStates.invite_link)
-    await call.message.answer(
-        "🔗 <b>УСТАНОВКА ССЫЛКИ</b>\n\n"
-        "Отправь новую пригласительную ссылку Telegram.\n"
-        "Поддерживаются ссылки вида:\n"
-        "<code>https://t.me/+XXXXX</code>\n\n"
-        "Старая ссылка будет заменена.\n"
-        "Для отмены отправь /cancel."
-    )
-    await call.answer()
-
-
-@dp.message(AdminStates.invite_link)
-async def save_new_link(message: Message, state: FSMContext):
-    if not await is_owner(message.from_user.id):
-        await state.clear()
-        return
-
-    link = (message.text or "").strip()
-
-    if not valid_invite_link(link):
-        await message.answer(
-            "❌ Не похоже на пригласительную ссылку Telegram.\n"
-            "Отправь ссылку формата https://t.me/+XXXXX"
-        )
-        return
-
-    await set_invite_link(link)
-    await log_action(message.from_user.id, "SET_LINK", "Ссылка приглашения изменена")
-
-    await message.answer(
-        "✅ <b>Ссылка сохранена!</b>\n\n"
-        "Теперь при одобрении заявки бот будет отправлять эту ссылку."
-    )
-    await state.clear()
-
-
-@dp.message(Command("setlink"))
-async def setlink_command(message: Message):
-    if not await is_owner(message.from_user.id):
-        return
-
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) != 2 or not valid_invite_link(parts[1]):
-        await message.answer(
-            "Использование:\n/setlink https://t.me/+XXXXX"
-        )
-        return
-
-    await set_invite_link(parts[1].strip())
-    await log_action(message.from_user.id, "SET_LINK", "Ссылка изменена командой")
-    await message.answer("✅ Пригласительная ссылка обновлена.")
-
-
-# =========================================================
-# MODERATION MENU
-# =========================================================
-
-@dp.callback_query(F.data == "admin:moderation")
-async def moderation_menu(call: CallbackQuery):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="⚠️ Выдать варн", callback_data="mod:warn"),
-                InlineKeyboardButton(text="🔇 Выдать мут", callback_data="mod:mute")
-            ],
-            [
-                InlineKeyboardButton(text="🔨 Забанить", callback_data="mod:ban"),
-                InlineKeyboardButton(text="♻️ Разбанить", callback_data="mod:unban")
-            ],
-            [
-                InlineKeyboardButton(text="🔊 Снять мут", callback_data="mod:unmute"),
-                InlineKeyboardButton(text="📋 Варны", callback_data="mod:warns")
-            ]
-        ]
-    )
-
-    await call.message.answer(
-        "🛡 <b>МОДЕРАЦИЯ</b>\n\n"
-        "Выбери действие. Для команд можно использовать ID пользователя "
-        "или ответить на его сообщение.",
-        reply_markup=keyboard
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("mod:"))
-async def moderation_action(call: CallbackQuery, state: FSMContext):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    action = call.data.split(":")[1]
-
-    if action == "warns":
-        await call.message.answer(
-            "Используй команду:\n/warns USER_ID"
-        )
-        await call.answer()
-        return
-
-    await state.set_state(AdminStates.moderation_user)
-    await state.update_data(moderation_action=action)
-
-    names = {
-        "warn": "выдать предупреждение",
-        "mute": "выдать мут",
-        "ban": "забанить",
-        "unban": "разбанить",
-        "unmute": "снять мут"
-    }
-
-    await call.message.answer(
-        f"Отправь Telegram ID пользователя, которого нужно {names.get(action, action)}.\n"
-        "Можно также ответить командой на сообщение пользователя.\n"
-        "Для отмены отправь /cancel."
-    )
-    await call.answer()
-
-
-@dp.message(AdminStates.moderation_user)
-async def moderation_get_user(message: Message, state: FSMContext):
-    if not await is_staff(message.from_user.id):
-        await state.clear()
-        return
-
-    target = parse_target(message)
-
-    if target is None:
-        await message.answer("Не удалось определить ID. Отправь числовой Telegram ID.")
-        return
-
-    if target == OWNER_ID:
-        await message.answer("Нельзя применять наказания к владельцу бота.")
-        await state.clear()
-        return
-
-    data = await state.get_data()
-    action = data["moderation_action"]
-
-    await state.update_data(target_user=target)
-
-    if action in ("unban", "unmute"):
-        await execute_moderation(message, state, action, target, "Снято администрацией", None)
-        return
-
-    await state.set_state(AdminStates.moderation_reason)
-    await message.answer("Напиши причину действия:")
-
-
-@dp.message(AdminStates.moderation_reason)
-async def moderation_get_reason(message: Message, state: FSMContext):
-    if not await is_staff(message.from_user.id):
-        await state.clear()
-        return
-
-    reason = (message.text or "").strip()
-    if not reason:
-        await message.answer("Укажи причину.")
-        return
-
-    data = await state.get_data()
-    action = data["moderation_action"]
-    target = data["target_user"]
-
-    await state.update_data(moderation_reason=reason)
-
-    if action == "warn" or action == "ban":
-        await execute_moderation(message, state, action, target, reason, None)
-        return
-
-    await state.set_state(AdminStates.moderation_duration)
-    await message.answer(
-        "Укажи длительность в минутах.\n"
-        "Например: 60 — час, 1440 — сутки, 10080 — неделя."
-    )
-
-
-@dp.message(AdminStates.moderation_duration)
-async def moderation_get_duration(message: Message, state: FSMContext):
-    if not await is_staff(message.from_user.id):
-        await state.clear()
-        return
-
-    if not (message.text or "").strip().isdigit():
-        await message.answer("Отправь длительность числом в минутах.")
-        return
-
-    minutes = int(message.text.strip())
-    if minutes < 1 or minutes > 525600:
-        await message.answer("Укажи от 1 минуты до 525600 минут.")
-        return
-
-    data = await state.get_data()
-    await execute_moderation(
-        message,
-        state,
-        data["moderation_action"],
-        data["target_user"],
-        data["moderation_reason"],
-        minutes
-    )
-
-
-async def execute_moderation(message, state, action, target, reason, minutes):
-    admin_id = message.from_user.id
-
-    if GROUP_ID == 0:
-        await message.answer("❌ Не задан GROUP_ID в Railway Variables.")
-        await state.clear()
-        return
-
-    until = None
-    until_iso = None
+            user.full_name or "",
+            current_time(),
+            current_time(),
+            1 if count_message else 0
+        ))
+
+        if count_message:
+            db.execute("""
+                INSERT INTO activity(user_id, day, messages)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id, day)
+                DO UPDATE SET messages=messages+1
+            """, (user.id, day))
+
+        db.commit()
+
+
+# =====================================================
+# ОБЩИЕ ФУНКЦИИ
+# =====================================================
+
+async def notify_admins(text):
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text)
+        except (TelegramForbiddenError, TelegramBadRequest):
+            pass
+
+
+async def typing_message(chat_id, text):
+    message = await bot.send_message(chat_id, "⌨️")
+
+    step = max(1, len(text) // 30)
+
+    for i in range(step, len(text) + step, step):
+        try:
+            await message.edit_text(text[:i])
+            await asyncio.sleep(0.08)
+        except TelegramBadRequest:
+            break
 
     try:
-        if action == "warn":
-            await db_execute(
-                """
-                INSERT INTO warnings(user_id, admin_id, reason, created_at)
-                VALUES(?, ?, ?, ?)
-                """,
-                (target, admin_id, reason, now())
+        await message.edit_text(text)
+    except TelegramBadRequest:
+        pass
+
+    return message
+
+
+def get_reply_user(message):
+    if message.reply_to_message:
+        return message.reply_to_message.from_user
+    return None
+
+
+def parse_duration(value):
+    value = value.strip().lower()
+
+    match = re.fullmatch(r"(\d+)\s*(м|мин|ч|час|д|дн)?", value)
+
+    if not match:
+        return None
+
+    number = int(match.group(1))
+    unit = match.group(2) or "м"
+
+    if unit in ("ч", "час"):
+        number *= 60
+    elif unit in ("д", "дн"):
+        number *= 1440
+
+    return max(1, min(number, 525600))
+
+
+async def mute_member(user_id, minutes):
+    until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+    await bot.restrict_chat_member(
+        COMMUNITY_CHAT_ID,
+        user_id,
+        ChatPermissions(can_send_messages=False),
+        until_date=until
+    )
+
+
+async def warn_member(user_id, admin_id, reason):
+    with connect_db() as db:
+        db.execute("""
+            INSERT INTO warnings(user_id, admin_id, reason, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (user_id, admin_id, reason, current_time()))
+
+        count = db.execute(
+            "SELECT COUNT(*) AS total FROM warnings WHERE user_id=?",
+            (user_id,)
+        ).fetchone()["total"]
+
+        db.commit()
+
+    try:
+        await bot.send_message(
+            user_id,
+            f"⚠️ Тебе выдано предупреждение.\n"
+            f"Причина: {escape_html(reason)}\n"
+            f"Предупреждений: {count}/{WARN_LIMIT}"
+        )
+    except (TelegramForbiddenError, TelegramBadRequest):
+        pass
+
+    if count >= WARN_LIMIT:
+        await mute_member(user_id, AUTO_MUTE_MINUTES)
+
+        await notify_admins(
+            f"🔇 Пользователь <code>{user_id}</code> "
+            f"автоматически заглушён на {AUTO_MUTE_MINUTES} минут."
+        )
+
+        return count, True
+
+    return count, False
+
+
+# =====================================================
+# МОДЕРАЦИЯ ОТВЕТОМ НА СООБЩЕНИЕ
+# =====================================================
+
+async def moderation_command(message):
+    if message.chat.id != COMMUNITY_CHAT_ID:
+        return False
+
+    if not is_admin(message.from_user.id):
+        return False
+
+    target = get_reply_user(message)
+
+    if not target:
+        return False
+
+    text = (message.text or "").strip()
+
+    if not text:
+        return False
+
+    parts = text.split(maxsplit=1)
+
+    command = parts[0].lower()
+    reason = parts[1] if len(parts) > 1 else "Причина не указана"
+
+    try:
+
+        # БАН
+        if command in ("бан", "/бан", "ban"):
+            await bot.ban_chat_member(
+                COMMUNITY_CHAT_ID,
+                target.id
             )
 
-            active = await db_fetchone(
-                "SELECT COUNT(*) AS total FROM warnings WHERE user_id = ? AND active = 1",
-                (target,)
-            )
-            count = active["total"]
-
-            await db_execute(
-                """
-                INSERT INTO moderation(user_id, admin_id, action, reason, created_at)
-                VALUES(?, ?, 'WARN', ?, ?)
-                """,
-                (target, admin_id, reason, now())
+            await message.reply(
+                f"⛔ {user_name(target)} заблокирован.\n"
+                f"Причина: {escape_html(reason)}"
             )
 
-            await notify_user(
-                target,
-                f"⚠️ <b>ТЕБЕ ВЫДАНО ПРЕДУПРЕЖДЕНИЕ</b>\n\n"
-                f"Причина: {reason}\n"
-                f"Активных предупреждений: {count}/3"
-            )
+        # МУТ
+        elif command in ("мут", "/мут", "mute"):
+            duration_text = reason.split()[0]
 
-            if count >= 3:
-                until = datetime.now(timezone.utc) + timedelta(hours=24)
-                until_iso = until.isoformat()
-                await bot.restrict_chat_member(
-                    GROUP_ID,
-                    target,
-                    permissions=ChatPermissions(can_send_messages=False),
-                    until_date=until
+            duration = parse_duration(
+                duration_text
+            ) if reason != "Причина не указана" else MUTE_DEFAULT_MINUTES
+
+            if duration is None:
+                await message.reply(
+                    "Формат: мут 30м, мут 2ч или мут 1д"
                 )
-                await db_execute(
-                    """
-                    INSERT INTO moderation(user_id, admin_id, action, reason, until_time, created_at)
-                    VALUES(?, ?, 'AUTO_MUTE', ?, ?, ?)
-                    """,
-                    (target, admin_id, "3 предупреждения", until_iso, now())
-                )
-                await notify_user(
-                    target,
-                    "🔇 У тебя 3 активных предупреждения. "
-                    "Выдан автоматический мут на 24 часа."
-                )
+                return True
 
-            await log_action(admin_id, "WARN", f"{target}: {reason}; всего {count}")
-            await message.answer(f"⚠️ Варн выдан пользователю <code>{target}</code>.\nАктивных варнов: {count}/3")
+            await mute_member(target.id, duration)
 
-        elif action == "ban":
-            await bot.ban_chat_member(GROUP_ID, target)
-            await db_execute(
-                """
-                INSERT INTO moderation(user_id, admin_id, action, reason, created_at)
-                VALUES(?, ?, 'BAN', ?, ?)
-                """,
-                (target, admin_id, reason, now())
+            await message.reply(
+                f"🔇 {user_name(target)} получил мут на {duration} минут."
             )
-            await notify_user(target, f"🔨 Ты заблокирован в Apellas Community.\nПричина: {reason}")
-            await log_action(admin_id, "BAN", f"{target}: {reason}")
-            await message.answer(f"🔨 Пользователь <code>{target}</code> заблокирован.")
 
-        elif action == "mute":
-            until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
-            until_iso = until.isoformat()
+        # ПРЕДУПРЕЖДЕНИЕ
+        elif command in ("варн", "/варн", "warn"):
+            count, muted = await warn_member(
+                target.id,
+                message.from_user.id,
+                reason
+            )
 
+            result = f"⚠️ Предупреждение выдано: {count}/{WARN_LIMIT}"
+
+            if muted:
+                result += f"\nАвтоматически выдан мут на {AUTO_MUTE_MINUTES} минут."
+
+            await message.reply(result)
+
+        # СНЯТИЕ МУТА
+        elif command in ("размут", "/размут", "unmute"):
             await bot.restrict_chat_member(
-                GROUP_ID,
-                target,
-                permissions=ChatPermissions(can_send_messages=False),
-                until_date=until
-            )
-            await db_execute(
-                """
-                INSERT INTO moderation(user_id, admin_id, action, reason, until_time, created_at)
-                VALUES(?, ?, 'MUTE', ?, ?, ?)
-                """,
-                (target, admin_id, reason, until_iso, now())
-            )
-            await notify_user(
-                target,
-                f"🔇 Тебе выдан мут на {minutes} минут.\nПричина: {reason}"
-            )
-            await log_action(admin_id, "MUTE", f"{target}: {minutes} минут; {reason}")
-            await message.answer(f"🔇 Мут выдан пользователю <code>{target}</code> на {minutes} минут.")
-
-        elif action == "unban":
-            await bot.unban_chat_member(GROUP_ID, target, only_if_banned=True)
-            await db_execute(
-                """
-                INSERT INTO moderation(user_id, admin_id, action, reason, created_at)
-                VALUES(?, ?, 'UNBAN', ?, ?)
-                """,
-                (target, admin_id, reason, now())
-            )
-            await log_action(admin_id, "UNBAN", str(target))
-            await message.answer(f"♻️ Бан пользователя <code>{target}</code> снят.")
-
-        elif action == "unmute":
-            await bot.restrict_chat_member(
-                GROUP_ID,
-                target,
-                permissions=ChatPermissions(
+                COMMUNITY_CHAT_ID,
+                target.id,
+                ChatPermissions(
                     can_send_messages=True,
                     can_send_audios=True,
                     can_send_documents=True,
@@ -1222,366 +435,933 @@ async def execute_moderation(message, state, action, target, reason, minutes):
                     can_send_voice_notes=True,
                     can_send_polls=True,
                     can_send_other_messages=True,
-                    can_add_web_page_previews=True
+                    can_add_web_page_previews=True,
+                    can_invite_users=True
                 )
             )
-            await db_execute(
-                """
-                INSERT INTO moderation(user_id, admin_id, action, reason, created_at)
-                VALUES(?, ?, 'UNMUTE', ?, ?)
-                """,
-                (target, admin_id, reason, now())
-            )
-            await log_action(admin_id, "UNMUTE", str(target))
-            await message.answer(f"🔊 Мут пользователя <code>{target}</code> снят.")
 
-    except Exception as e:
-        logger.exception("Ошибка модерации")
-        await message.answer(
-            "❌ Не удалось выполнить действие.\n\n"
-            f"<code>{str(e)[:700]}</code>\n\n"
-            "Проверь, что бот является администратором группы и имеет "
-            "права блокировать участников и ограничивать участников."
+            await message.reply("🔊 Мут снят.")
+
+        # СНЯТИЕ БАНА
+        elif command in ("разбан", "/разбан", "unban"):
+            await bot.unban_chat_member(
+                COMMUNITY_CHAT_ID,
+                target.id,
+                only_if_banned=True
+            )
+
+            await message.reply("✅ Бан снят.")
+
+        # СНЯТИЕ ПОСЛЕДНЕГО ПРЕДУПРЕЖДЕНИЯ
+        elif command in ("снятьварн", "/снятьварн"):
+            with connect_db() as db:
+                warning = db.execute("""
+                    SELECT id FROM warnings
+                    WHERE user_id=?
+                    ORDER BY id DESC LIMIT 1
+                """, (target.id,)).fetchone()
+
+                if warning:
+                    db.execute(
+                        "DELETE FROM warnings WHERE id=?",
+                        (warning["id"],)
+                    )
+                    db.commit()
+
+            await message.reply(
+                "✅ Последнее предупреждение снято."
+                if warning else
+                "У пользователя нет предупреждений."
+            )
+
+        # ЧЁРНЫЙ СПИСОК
+        elif command in ("чс", "/чс", "blacklist"):
+            with connect_db() as db:
+                db.execute("""
+                    INSERT OR REPLACE INTO blacklist
+                    (user_id, reason, admin_id, created_at)
+                    VALUES (?, ?, ?, ?)
+                """, (
+                    target.id,
+                    reason,
+                    message.from_user.id,
+                    current_time()
+                ))
+                db.commit()
+
+            await message.reply("🚫 Пользователь добавлен в чёрный список.")
+
+        # УДАЛЕНИЕ ИЗ ЧЁРНОГО СПИСКА
+        elif command in ("изчс", "/изчс", "unblacklist"):
+            with connect_db() as db:
+                db.execute(
+                    "DELETE FROM blacklist WHERE user_id=?",
+                    (target.id,)
+                )
+                db.commit()
+
+            await message.reply("✅ Пользователь удалён из чёрного списка.")
+
+        else:
+            return False
+
+    except (TelegramBadRequest, TelegramForbiddenError) as error:
+        await message.reply(
+            f"Не удалось выполнить действие: {escape_html(error)}"
         )
 
-    await state.clear()
+    return True
 
 
-# =========================================================
-# MODERATION COMMANDS
-# =========================================================
+# =====================================================
+# СТАРТ И ПОМОЩЬ
+# =====================================================
 
-@dp.message(Command("warn"))
-async def cmd_warn(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-    target = parse_target(message)
-    parts = (message.text or "").split(maxsplit=2)
-    if not target or len(parts) < 3:
-        await message.answer("Использование: /warn USER_ID причина\nИли ответь на сообщение: /warn причина")
-        return
-    reason = parts[2] if parts[1].isdigit() else parts[1]
-    await direct_moderation(message, "warn", target, reason)
+@dp.message(CommandStart())
+async def start_handler(message: Message):
+    await save_user(message.from_user)
 
-
-@dp.message(Command("ban"))
-async def cmd_ban(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-    target = parse_target(message)
-    parts = (message.text or "").split(maxsplit=2)
-    if not target:
-        await message.answer("Использование: /ban USER_ID причина")
-        return
-    reason = parts[2] if len(parts) > 2 and parts[1].isdigit() else (
-        parts[1] if len(parts) > 1 and not parts[1].isdigit() else "Причина не указана"
+    await typing_message(
+        message.chat.id,
+        "Привет! 👋 Я бот нашего комьюнити.\n\n"
+        "Доступные команды:\n"
+        "/apply — подать заявку\n"
+        "/report — отправить жалобу\n"
+        "/appeal — подать апелляцию\n"
+        "/rep — посмотреть репутацию\n"
+        "/help — помощь"
     )
-    await direct_moderation(message, "ban", target, reason)
 
 
-@dp.message(Command("unban"))
-async def cmd_unban(message: Message):
-    if not await is_staff(message.from_user.id):
+@dp.message(Command("help"))
+async def help_handler(message: Message):
+    await message.answer(
+        "📌 <b>Команды участников</b>\n"
+        "/apply — анкета на вступление\n"
+        "/report текст — жалоба\n"
+        "/appeal текст — апелляция\n"
+        "/rep — репутация\n"
+        "+rep — выдать репутацию ответом на сообщение\n\n"
+        "🛠 <b>Команды администрации</b>\n"
+        "/admin — панель\n"
+        "/stats — статистика\n"
+        "/openreports — жалобы\n"
+        "/openappeals — апелляции\n\n"
+        "Модерация выполняется ответом на сообщение участника:\n"
+        "бан причина\n"
+        "мут 30м\n"
+        "мут 2ч\n"
+        "варн причина\n"
+        "размут\n"
+        "разбан\n"
+        "снятьварн\n"
+        "чс причина\n"
+        "изчс"
+    )
+
+
+# =====================================================
+# АНКЕТА НА ВСТУПЛЕНИЕ
+# =====================================================
+
+@dp.message(Command("apply"))
+async def application_start(message: Message):
+    user_id = message.from_user.id
+
+    if message.chat.type != ChatType.PRIVATE:
+        await message.reply("Анкету нужно заполнять в личных сообщениях бота.")
         return
-    target = parse_target(message)
-    if not target:
-        await message.answer("Использование: /unban USER_ID")
+
+    with connect_db() as db:
+        blocked = db.execute(
+            "SELECT 1 FROM blacklist WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+
+        pending = db.execute("""
+            SELECT 1 FROM applications
+            WHERE user_id=? AND status='voting'
+        """, (user_id,)).fetchone()
+
+    if blocked:
+        await message.answer(
+            "🚫 Ты находишься в чёрном списке и не можешь подать заявку."
+        )
         return
-    await direct_moderation(message, "unban", target, "Снято администрацией")
+
+    if pending:
+        await message.answer(
+            "У тебя уже есть заявка на рассмотрении."
+        )
+        return
+
+    user_flows[user_id] = {
+        "step": 0,
+        "answers": []
+    }
+
+    await message.answer(
+        "📝 Начинаем заполнение анкеты.\n"
+        "Ответь последовательно на 10 вопросов.\n\n"
+        + QUESTIONS[0]
+    )
 
 
-@dp.message(Command("mute"))
-async def cmd_mute(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-    parts = (message.text or "").split(maxsplit=3)
-    target = parse_target(message)
-    if not target:
-        await message.answer("Использование: /mute USER_ID минуты причина")
+@dp.message(F.chat.type == ChatType.PRIVATE)
+async def private_messages(message: Message):
+    await save_user(message.from_user, count_message=True)
+
+    user_id = message.from_user.id
+
+    if user_id not in user_flows:
         return
 
-    if len(parts) >= 3 and parts[1].isdigit():
-        minutes = int(parts[2]) if parts[2].isdigit() else 60
-        reason = parts[3] if len(parts) > 3 else "Причина не указана"
+    if not message.text or message.text.startswith("/"):
+        return
+
+    flow = user_flows[user_id]
+
+    flow["answers"].append(message.text.strip())
+    flow["step"] += 1
+
+    if flow["step"] < len(QUESTIONS):
+        await message.answer(
+            QUESTIONS[flow["step"]]
+        )
+        return
+
+    answers = "\n\n".join(
+        f"<b>{i + 1}.</b> {escape_html(answer)}"
+        for i, answer in enumerate(flow["answers"])
+    )
+
+    del user_flows[user_id]
+
+    with connect_db() as db:
+        cursor = db.execute("""
+            INSERT INTO applications
+            (user_id, answers, status, created_at)
+            VALUES (?, ?, 'voting', ?)
+        """, (
+            user_id,
+            answers,
+            current_time()
+        ))
+
+        application_id = cursor.lastrowid
+        db.commit()
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="👍 Берём",
+                callback_data=f"vote:{application_id}:1"
+            ),
+            InlineKeyboardButton(
+                text="👎 Не нужен",
+                callback_data=f"vote:{application_id}:-1"
+            )
+        ]]
+    )
+
+    application_text = (
+        f"📨 <b>НОВАЯ ЗАЯВКА №{application_id}</b>\n\n"
+        f"Кандидат: {escape_html(message.from_user.full_name)}\n"
+        f"Username: @{escape_html(message.from_user.username or 'нет')}\n"
+        f"ID: <code>{user_id}</code>\n\n"
+        f"{answers}\n\n"
+        f"🗳 Голосование длится {VOTING_MINUTES} минут."
+    )
+
+    try:
+        sent = await bot.send_message(
+            COMMUNITY_CHAT_ID,
+            application_text,
+            reply_markup=keyboard
+        )
+
+        with connect_db() as db:
+            db.execute(
+                "UPDATE applications SET message_id=? WHERE id=?",
+                (sent.message_id, application_id)
+            )
+            db.commit()
+
+        vote_tasks[application_id] = asyncio.create_task(
+            schedule_vote_finish(application_id, VOTING_MINUTES * 60)
+        )
+
+        await message.answer(
+            "✅ Заявка отправлена, ожидай одобрения — "
+            "мы отправили её в чат комьюнити."
+        )
+
+    except Exception:
+        logging.exception("Ошибка отправки заявки")
+
+        await message.answer(
+            "Не удалось отправить заявку. Сообщи администратору."
+        )
+
+        with connect_db() as db:
+            db.execute(
+                "UPDATE applications SET status='error' WHERE id=?",
+                (application_id,)
+            )
+            db.commit()
+
+
+# =====================================================
+# ГОЛОСОВАНИЕ
+# =====================================================
+
+@dp.callback_query(F.data.startswith("vote:"))
+async def vote_handler(callback: CallbackQuery):
+    try:
+        _, application_id, vote = callback.data.split(":")
+        application_id = int(application_id)
+        vote = int(vote)
+    except Exception:
+        await callback.answer("Некорректный голос.", show_alert=True)
+        return
+
+    if callback.message.chat.id != COMMUNITY_CHAT_ID:
+        await callback.answer("Голосование доступно только в чате.", show_alert=True)
+        return
+
+    with connect_db() as db:
+        application = db.execute(
+            "SELECT * FROM applications WHERE id=?",
+            (application_id,)
+        ).fetchone()
+
+        if not application or application["status"] != "voting":
+            await callback.answer("Голосование уже закрыто.", show_alert=True)
+            return
+
+        if callback.from_user.id == application["user_id"]:
+            await callback.answer(
+                "Нельзя голосовать за собственную заявку.",
+                show_alert=True
+            )
+            return
+
+        exists = db.execute("""
+            SELECT 1 FROM votes
+            WHERE application_id=? AND voter_id=?
+        """, (
+            application_id,
+            callback.from_user.id
+        )).fetchone()
+
+        if exists:
+            await callback.answer(
+                "Ты уже проголосовал. Изменить голос нельзя.",
+                show_alert=True
+            )
+            return
+
+        db.execute("""
+            INSERT INTO votes
+            (application_id, voter_id, vote, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (
+            application_id,
+            callback.from_user.id,
+            vote,
+            current_time()
+        ))
+
+        db.commit()
+
+    await callback.answer(
+        "Твой голос учтён: " + ("👍" if vote == 1 else "👎")
+    )
+
+
+async def finish_vote(application_id):
+    with connect_db() as db:
+        application = db.execute(
+            "SELECT * FROM applications WHERE id=?",
+            (application_id,)
+        ).fetchone()
+
+        if not application or application["status"] != "voting":
+            return
+
+        yes = db.execute("""
+            SELECT COUNT(*) AS total FROM votes
+            WHERE application_id=? AND vote=1
+        """, (application_id,)).fetchone()["total"]
+
+        no = db.execute("""
+            SELECT COUNT(*) AS total FROM votes
+            WHERE application_id=? AND vote=-1
+        """, (application_id,)).fetchone()["total"]
+
+        approved = yes > no
+
+        status = "approved" if approved else "rejected"
+
+        db.execute("""
+            UPDATE applications
+            SET status=?, decided_at=?
+            WHERE id=?
+        """, (
+            status,
+            current_time(),
+            application_id
+        ))
+
+        db.commit()
+
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=COMMUNITY_CHAT_ID,
+            message_id=application["message_id"],
+            reply_markup=None
+        )
+    except TelegramBadRequest:
+        pass
+
+    result = (
+        f"🗳 Голосование по заявке №{application_id} завершено.\n"
+        f"👍 За: {yes}\n"
+        f"👎 Против: {no}\n\n"
+    )
+
+    if approved:
+        result += "✅ Кандидат одобрен."
     else:
-        await message.answer("Использование: /mute USER_ID минуты причина")
-        return
+        result += "❌ Заявка отклонена."
 
-    await direct_moderation(message, "mute", target, reason, minutes)
+        if yes == no:
+            result += "\nПри равенстве голосов решение — отказ."
 
+    await bot.send_message(
+        COMMUNITY_CHAT_ID,
+        result
+    )
 
-@dp.message(Command("unmute"))
-async def cmd_unmute(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-    target = parse_target(message)
-    if not target:
-        await message.answer("Использование: /unmute USER_ID")
-        return
-    await direct_moderation(message, "unmute", target, "Снято администрацией")
+    candidate_id = application["user_id"]
 
+    if approved:
+        try:
+            invite = await bot.create_chat_invite_link(
+                chat_id=COMMUNITY_CHAT_ID,
+                member_limit=1,
+                name=f"application-{application_id}"
+            )
 
-async def direct_moderation(message, action, target, reason, minutes=None):
-    if target == OWNER_ID:
-        await message.answer("Нельзя применять наказания к владельцу.")
-        return
+            await bot.send_message(
+                candidate_id,
+                "🎉 Поздравляем! Твоя заявка одобрена.\n\n"
+                "Вот твоя одноразовая ссылка для вступления:\n"
+                f"{invite.invite_link}"
+            )
 
-    # Повторно используем ту же логику модерации
-    class DummyState:
-        async def clear(self):
+        except (TelegramForbiddenError, TelegramBadRequest):
+            await notify_admins(
+                f"⚠️ Заявка №{application_id} одобрена, "
+                f"но не удалось отправить приглашение.\n"
+                f"ID кандидата: <code>{candidate_id}</code>\n"
+                "Попроси кандидата открыть бота через /start."
+            )
+
+    else:
+        try:
+            await bot.send_message(
+                candidate_id,
+                "Спасибо за интерес к нашему комьюнити. "
+                "К сожалению, заявка не одобрена."
+            )
+        except (TelegramForbiddenError, TelegramBadRequest):
             pass
 
-    await execute_moderation(message, DummyState(), action, target, reason, minutes)
+    vote_tasks.pop(application_id, None)
 
 
-@dp.message(Command("warns"))
-async def cmd_warns(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-    parts = (message.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Использование: /warns USER_ID")
-        return
-
-    target = int(parts[1])
-    rows = await db_fetchall(
-        """
-        SELECT id, reason, created_at FROM warnings
-        WHERE user_id = ? AND active = 1
-        ORDER BY id DESC
-        """,
-        (target,)
-    )
-
-    if not rows:
-        await message.answer("У пользователя нет активных предупреждений.")
-        return
-
-    text = f"⚠️ <b>Активные предупреждения {target}</b>\n\n"
-    for row in rows:
-        text += f"#{row['id']} — {row['reason']}\nДата: {row['created_at']}\n\n"
-
-    await message.answer(text)
+async def schedule_vote_finish(application_id, seconds):
+    await asyncio.sleep(max(0, seconds))
+    await finish_vote(application_id)
 
 
-@dp.message(Command("unwarn"))
-async def cmd_unwarn(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-    parts = (message.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Использование: /unwarn ID_ПРЕДУПРЕЖДЕНИЯ")
-        return
+async def restore_votes():
+    with connect_db() as db:
+        applications = db.execute("""
+            SELECT id, created_at
+            FROM applications
+            WHERE status='voting'
+        """).fetchall()
 
-    warning_id = int(parts[1])
-    row = await db_fetchone(
-        "SELECT * FROM warnings WHERE id = ? AND active = 1",
-        (warning_id,)
-    )
-    if not row:
-        await message.answer("Активное предупреждение не найдено.")
-        return
+    for application in applications:
+        elapsed = current_time() - application["created_at"]
+        remaining = VOTING_MINUTES * 60 - elapsed
 
-    await db_execute(
-        "UPDATE warnings SET active = 0 WHERE id = ?",
-        (warning_id,)
-    )
-    await log_action(
-        message.from_user.id,
-        "UNWARN",
-        f"Предупреждение #{warning_id} пользователя {row['user_id']}"
-    )
-    await message.answer(f"✅ Предупреждение #{warning_id} снято.")
+        vote_tasks[application["id"]] = asyncio.create_task(
+            schedule_vote_finish(application["id"], remaining)
+        )
 
 
-# =========================================================
-# MEMBERS / STATS / LOGS
-# =========================================================
+# =====================================================
+# ЖАЛОБЫ
+# =====================================================
 
-@dp.callback_query(F.data == "admin:members")
-async def admin_members(call: CallbackQuery):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    rows = await db_fetchall(
-        "SELECT user_id, username, nickname, joined_at FROM users ORDER BY joined_at DESC LIMIT 30"
-    )
-
-    if not rows:
-        await call.message.answer("Пока нет сохранённых участников.")
-    else:
-        text = "👥 <b>ПОСЛЕДНИЕ УЧАСТНИКИ</b>\n\n"
-        for row in rows:
-            text += (
-                f"• {row['nickname'] or 'Без имени'} "
-                f"— <code>{row['user_id']}</code> "
-                f"@{row['username'] or 'нет username'}\n"
-            )
-        await call.message.answer(text)
-
-    await call.answer()
-
-
-@dp.callback_query(F.data == "admin:stats")
-async def admin_stats(call: CallbackQuery):
-    if not await is_staff(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    users = await db_fetchone("SELECT COUNT(*) AS n FROM users")
-    pending = await db_fetchone("SELECT COUNT(*) AS n FROM applications WHERE status='pending'")
-    approved = await db_fetchone("SELECT COUNT(*) AS n FROM applications WHERE status='approved'")
-    rejected = await db_fetchone("SELECT COUNT(*) AS n FROM applications WHERE status='rejected'")
-    warnings = await db_fetchone("SELECT COUNT(*) AS n FROM warnings WHERE active=1")
-    link = await get_invite_link()
-
-    await call.message.answer(
-        "📊 <b>СТАТИСТИКА APELLAS</b>\n\n"
-        f"👥 Пользователей в базе: {users['n']}\n"
-        f"⏳ Заявок на рассмотрении: {pending['n']}\n"
-        f"✅ Одобрено: {approved['n']}\n"
-        f"❌ Отклонено: {rejected['n']}\n"
-        f"⚠️ Активных варнов: {warnings['n']}\n"
-        f"🔗 Ссылка: {'установлена' if link else 'не установлена'}"
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "admin:logs")
-async def admin_logs(call: CallbackQuery):
-    if not await is_owner(call.from_user.id):
-        await call.answer("Только владелец может просматривать журнал.", show_alert=True)
-        return
-
-    rows = await db_fetchall(
-        "SELECT * FROM logs ORDER BY id DESC LIMIT 20"
-    )
-
-    if not rows:
-        await call.message.answer("Журнал пока пуст.")
-    else:
-        text = "📋 <b>ПОСЛЕДНИЕ ДЕЙСТВИЯ</b>\n\n"
-        for row in rows:
-            text += (
-                f"#{row['id']} | {row['action']}\n"
-                f"Админ: <code>{row['admin_id']}</code>\n"
-                f"{row['details']}\n"
-                f"{row['created_at']}\n\n"
-            )
-        await call.message.answer(text)
-
-    await call.answer()
-
-
-# =========================================================
-# STAFF MANAGEMENT — OWNER ONLY
-# =========================================================
-
-@dp.message(Command("staff_add"))
-async def staff_add(message: Message):
-    if not await is_owner(message.from_user.id):
-        return
-
-    parts = (message.text or "").split()
-    if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in ("admin", "moderator"):
-        await message.answer(
-            "Использование:\n"
-            "/staff_add USER_ID admin\n"
-            "/staff_add USER_ID moderator"
+@dp.message(Command("report"))
+async def report_handler(message: Message):
+    if message.chat.type != ChatType.PRIVATE:
+        await message.reply(
+            "Отправь жалобу мне в личные сообщения командой:\n"
+            "/report текст жалобы"
         )
         return
 
-    user_id = int(parts[1])
-    role = parts[2]
+    text = message.text.partition(" ")[2].strip()
 
-    await db_execute(
-        """
-        INSERT INTO staff(user_id, role)
-        VALUES(?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET role = excluded.role
-        """,
-        (user_id, role)
-    )
-
-    await log_action(message.from_user.id, "STAFF_ADD", f"{user_id}: {role}")
-    await message.answer(f"✅ Пользователь <code>{user_id}</code> добавлен в команду: {role}.")
-
-
-@dp.message(Command("staff_remove"))
-async def staff_remove(message: Message):
-    if not await is_owner(message.from_user.id):
+    if not text:
+        await message.answer(
+            "Напиши так:\n/report текст жалобы"
+        )
         return
 
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /staff_remove USER_ID")
-        return
+    target = None
 
-    user_id = int(parts[1])
-    if user_id == OWNER_ID:
-        await message.answer("Нельзя удалить владельца.")
-        return
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target = message.reply_to_message.from_user.id
 
-    await db_execute("DELETE FROM staff WHERE user_id = ?", (user_id,))
-    await log_action(message.from_user.id, "STAFF_REMOVE", str(user_id))
-    await message.answer(f"✅ Пользователь <code>{user_id}</code> удалён из команды.")
+    with connect_db() as db:
+        cursor = db.execute("""
+            INSERT INTO reports
+            (reporter_id, target_id, text, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (
+            message.from_user.id,
+            target,
+            text,
+            current_time()
+        ))
 
+        report_id = cursor.lastrowid
+        db.commit()
 
-@dp.message(Command("staff"))
-async def staff_list(message: Message):
-    if not await is_staff(message.from_user.id):
-        return
-
-    rows = await db_fetchall("SELECT user_id, role FROM staff ORDER BY role, user_id")
-    text = "🛡 <b>КОМАНДА APELLAS</b>\n\n"
-
-    for row in rows:
-        text += f"• <code>{row['user_id']}</code> — {row['role']}\n"
-
-    await message.answer(text)
-
-
-# =========================================================
-# ID HELPER
-# =========================================================
-
-@dp.message(Command("id"))
-async def id_command(message: Message):
     await message.answer(
-        f"🆔 ID этого чата: <code>{message.chat.id}</code>\n"
-        f"Твой Telegram ID: <code>{message.from_user.id}</code>"
+        f"✅ Жалоба №{report_id} отправлена администрации."
+    )
+
+    await notify_admins(
+        f"🚨 <b>НОВАЯ ЖАЛОБА №{report_id}</b>\n"
+        f"От пользователя: <code>{message.from_user.id}</code>\n"
+        f"На пользователя: <code>{target or 'не указан'}</code>\n\n"
+        f"{escape_html(text)}"
     )
 
 
-# =========================================================
-# FALLBACK
-# =========================================================
+# =====================================================
+# АПЕЛЛЯЦИИ
+# =====================================================
 
-@dp.message()
-async def fallback(message: Message):
-    if message.chat.type == "private":
+@dp.message(Command("appeal"))
+async def appeal_handler(message: Message):
+    text = message.text.partition(" ")[2].strip()
+
+    if not text:
         await message.answer(
-            "Выбери действие в меню ниже или отправь /start.",
-            reply_markup=main_keyboard
+            "Напиши так:\n/appeal текст апелляции"
+        )
+        return
+
+    with connect_db() as db:
+        cursor = db.execute("""
+            INSERT INTO appeals(user_id, text, created_at)
+            VALUES (?, ?, ?)
+        """, (
+            message.from_user.id,
+            text,
+            current_time()
+        ))
+
+        appeal_id = cursor.lastrowid
+        db.commit()
+
+    await message.answer(
+        f"✅ Апелляция №{appeal_id} отправлена администрации."
+    )
+
+    await notify_admins(
+        f"📨 <b>НОВАЯ АПЕЛЛЯЦИЯ №{appeal_id}</b>\n"
+        f"Пользователь: <code>{message.from_user.id}</code>\n\n"
+        f"{escape_html(text)}"
+    )
+
+
+# =====================================================
+# РАБОТА С ЖАЛОБАМИ И АПЕЛЛЯЦИЯМИ
+# =====================================================
+
+@dp.message(Command("openreports"))
+async def open_reports(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    with connect_db() as db:
+        rows = db.execute("""
+            SELECT * FROM reports
+            WHERE status='open'
+            ORDER BY id DESC LIMIT 30
+        """).fetchall()
+
+    if not rows:
+        await message.answer("Открытых жалоб нет.")
+        return
+
+    for row in rows:
+        await message.answer(
+            f"🚨 Жалоба №{row['id']}\n"
+            f"От: {row['reporter_id']}\n"
+            f"На: {row['target_id'] or 'не указан'}\n"
+            f"Текст: {escape_html(row['text'])}\n\n"
+            f"Закрыть: /closereport {row['id']}"
         )
 
 
-# =========================================================
-# STARTUP
-# =========================================================
+@dp.message(Command("openappeals"))
+async def open_appeals(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    with connect_db() as db:
+        rows = db.execute("""
+            SELECT * FROM appeals
+            WHERE status='open'
+            ORDER BY id DESC LIMIT 30
+        """).fetchall()
+
+    if not rows:
+        await message.answer("Открытых апелляций нет.")
+        return
+
+    for row in rows:
+        await message.answer(
+            f"📨 Апелляция №{row['id']}\n"
+            f"Пользователь: {row['user_id']}\n"
+            f"Текст: {escape_html(row['text'])}\n\n"
+            f"Закрыть: /closeappeal {row['id']}"
+        )
+
+
+@dp.message(Command("closereport"))
+async def close_report(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = message.text.split()
+
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Использование: /closereport ID")
+        return
+
+    with connect_db() as db:
+        db.execute(
+            "UPDATE reports SET status='closed' WHERE id=?",
+            (int(parts[1]),)
+        )
+        db.commit()
+
+    await message.answer("✅ Жалоба закрыта.")
+
+
+@dp.message(Command("closeappeal"))
+async def close_appeal(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = message.text.split()
+
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Использование: /closeappeal ID")
+        return
+
+    with connect_db() as db:
+        db.execute(
+            "UPDATE appeals SET status='closed' WHERE id=?",
+            (int(parts[1]),)
+        )
+        db.commit()
+
+    await message.answer("✅ Апелляция закрыта.")
+
+
+# =====================================================
+# РЕПУТАЦИЯ
+# =====================================================
+
+@dp.message(Command("rep"))
+async def reputation_handler(message: Message):
+    target = get_reply_user(message) or message.from_user
+
+    with connect_db() as db:
+        row = db.execute(
+            "SELECT points FROM reputation WHERE user_id=?",
+            (target.id,)
+        ).fetchone()
+
+    points = row["points"] if row else 0
+
+    await message.answer(
+        f"⭐ Репутация {user_name(target)}: {points}"
+    )
+
+
+@dp.message(F.text.regexp(r"^\+rep$"))
+async def give_reputation(message: Message):
+    target = get_reply_user(message)
+
+    if not target:
+        await message.reply(
+            "Чтобы выдать репутацию, ответь на сообщение пользователя командой +rep."
+        )
+        return
+
+    if target.id == message.from_user.id:
+        await message.reply("Нельзя повышать репутацию самому себе.")
+        return
+
+    with connect_db() as db:
+        exists = db.execute("""
+            SELECT 1 FROM rep_given
+            WHERE giver_id=? AND target_id=?
+        """, (
+            message.from_user.id,
+            target.id
+        )).fetchone()
+
+        if exists:
+            await message.reply(
+                "Ты уже выдавал этому пользователю репутацию."
+            )
+            return
+
+        db.execute("""
+            INSERT INTO rep_given(giver_id, target_id, created_at)
+            VALUES (?, ?, ?)
+        """, (
+            message.from_user.id,
+            target.id,
+            current_time()
+        ))
+
+        db.execute("""
+            INSERT INTO reputation(user_id, points)
+            VALUES (?, 1)
+            ON CONFLICT(user_id)
+            DO UPDATE SET points=points+1
+        """, (target.id,))
+
+        db.commit()
+
+    await message.reply(
+        f"⭐ Репутация повышена для {user_name(target)}."
+    )
+
+
+# =====================================================
+# СТАТИСТИКА И АДМИН-ПАНЕЛЬ
+# =====================================================
+
+@dp.message(Command("stats"))
+async def statistics_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    with connect_db() as db:
+        users = db.execute(
+            "SELECT COUNT(*) AS n FROM users"
+        ).fetchone()["n"]
+
+        applications = db.execute(
+            "SELECT COUNT(*) AS n FROM applications"
+        ).fetchone()["n"]
+
+        pending = db.execute("""
+            SELECT COUNT(*) AS n FROM applications
+            WHERE status='voting'
+        """).fetchone()["n"]
+
+        reports = db.execute("""
+            SELECT COUNT(*) AS n FROM reports
+            WHERE status='open'
+        """).fetchone()["n"]
+
+        appeals = db.execute("""
+            SELECT COUNT(*) AS n FROM appeals
+            WHERE status='open'
+        """).fetchone()["n"]
+
+        warnings = db.execute(
+            "SELECT COUNT(*) AS n FROM warnings"
+        ).fetchone()["n"]
+
+        active = db.execute("""
+            SELECT COUNT(DISTINCT user_id) AS n
+            FROM activity WHERE day=?
+        """, (today,)).fetchone()["n"]
+
+    await message.answer(
+        "📊 <b>СТАТИСТИКА КОМЬЮНИТИ</b>\n\n"
+        f"👥 Пользователей в базе: {users}\n"
+        f"🔥 Активных сегодня: {active}\n"
+        f"📝 Заявок всего: {applications}\n"
+        f"🗳 Заявок на голосовании: {pending}\n"
+        f"🚨 Открытых жалоб: {reports}\n"
+        f"📨 Открытых апелляций: {appeals}\n"
+        f"⚠️ Выдано предупреждений: {warnings}"
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    await message.answer(
+        "🛠 <b>ПАНЕЛЬ АДМИНИСТРАТОРА</b>\n\n"
+        "/stats — статистика\n"
+        "/openreports — открытые жалобы\n"
+        "/openappeals — открытые апелляции\n"
+        "/closereport ID — закрыть жалобу\n"
+        "/closeappeal ID — закрыть апелляцию\n\n"
+        "<b>Модерация ответом на сообщение:</b>\n"
+        "бан причина\n"
+        "мут 30м\n"
+        "мут 2ч\n"
+        "варн причина\n"
+        "размут\n"
+        "разбан\n"
+        "снятьварн\n"
+        "чс причина\n"
+        "изчс"
+    )
+
+
+# =====================================================
+# ПРИВЕТСТВИЕ НОВЫХ УЧАСТНИКОВ
+# =====================================================
+
+@dp.message(F.new_chat_members)
+async def welcome_handler(message: Message):
+    if message.chat.id != COMMUNITY_CHAT_ID:
+        return
+
+    for member in message.new_chat_members:
+        if member.is_bot:
+            continue
+
+        await save_user(member)
+
+        await message.answer(
+            f"👋 Добро пожаловать, {user_name(member)}!\n\n"
+            "Рады видеть тебя в нашем комьюнити ❤️\n"
+            "Ознакомься с правилами и участвуй в жизни сообщества!"
+        )
+
+
+# =====================================================
+# АВТОМОДЕРАЦИЯ И АКТИВНОСТЬ
+# =====================================================
+
+@dp.message(F.chat.id == COMMUNITY_CHAT_ID)
+async def group_handler(message: Message):
+    if not message.from_user or message.from_user.is_bot:
+        return
+
+    await save_user(
+        message.from_user,
+        count_message=True
+    )
+
+    # Команды администраторов обрабатываются ответом на сообщение.
+    if is_admin(message.from_user.id) and message.reply_to_message:
+        handled = await moderation_command(message)
+
+        if handled:
+            return
+
+    # Администраторов автомодерация не ограничивает.
+    if is_admin(message.from_user.id):
+        return
+
+    text = message.text or message.caption or ""
+    lower = text.lower()
+
+    violation = None
+
+    if BLOCK_LINKS and re.search(
+        r"(https?://|www\.|t\.me/|telegram\.me/)",
+        lower
+    ):
+        violation = "Запрещённые ссылки"
+
+    elif any(word in lower for word in FORBIDDEN_WORDS):
+        violation = "Запрещённое слово"
+
+    if violation:
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+
+        count, muted = await warn_member(
+            message.from_user.id,
+            0,
+            violation
+        )
+
+        result = (
+            f"⚠️ {escape_html(message.from_user.full_name)}, "
+            f"сообщение удалено: {violation}.\n"
+            f"Предупреждения: {count}/{WARN_LIMIT}"
+        )
+
+        if muted:
+            result += (
+                f"\n🔇 Выдан автоматический мут на "
+                f"{AUTO_MUTE_MINUTES} минут."
+            )
+
+        await bot.send_message(
+            COMMUNITY_CHAT_ID,
+            result
+        )
+
+
+# =====================================================
+# ВОССТАНОВЛЕНИЕ ГОЛОСОВАНИЙ И ЗАПУСК
+# =====================================================
 
 async def main():
-    await init_db()
+    init_db()
 
-    me = await bot.get_me()
-    logger.info("Bot started: @%s", me.username)
+    await restore_votes()
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(
-        bot,
-        allowed_updates=dp.resolve_used_update_types()
+    bot_info = await bot.get_me()
+
+    logging.info(
+        "Бот запущен: @%s",
+        bot_info.username
     )
+
+    try:
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types()
+        )
+    finally:
+        for task in vote_tasks.values():
+            task.cancel()
+
+        await bot.session.close()
 
 
 if __name__ == "__main__":
